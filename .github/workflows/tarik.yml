@@ -1,0 +1,54 @@
+name: Tarik data
+on:
+  schedule:
+    - cron: "17 22 * * *"   # setiap hari 05.17 WIB
+  workflow_dispatch:
+    inputs:
+      dari:
+        description: "Dari tanggal (YYYY-MM-DD). Kosongkan untuk 30 hari terakhir"
+      sampai:
+        description: "Sampai tanggal (YYYY-MM-DD). Kosongkan untuk hari ini"
+      mulai_dari_nol:
+        description: "Hapus data online lama dan mulai dari nol"
+        type: choice
+        options: ["tidak", "ya"]
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  tarik:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - id: pages
+        uses: actions/configure-pages@v6
+      - run: python -m unittest -q
+      - run: python build_site.py
+        env:
+          SITE_URL: ${{ steps.pages.outputs.base_url }}
+          SITE_PASSWORD: ${{ secrets.SITE_PASSWORD }}
+          LISTENER_PROJECTS: ${{ secrets.LISTENER_PROJECTS }}
+          YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
+          META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
+          THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
+          X_BEARER_TOKEN: ${{ secrets.X_BEARER_TOKEN }}
+          SERTAKAN_DM: ${{ vars.SERTAKAN_DM }}
+          DARI: ${{ inputs.dari }}
+          SAMPAI: ${{ inputs.sampai }}
+          MULAI_DARI_NOL: ${{ inputs.mulai_dari_nol }}
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - id: deploy
+        uses: actions/deploy-pages@v5
