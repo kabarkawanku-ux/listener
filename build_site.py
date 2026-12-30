@@ -149,7 +149,7 @@ def write(data, password, out):
     (out / "data.enc").write_bytes(lock(data, password))
     page = (HERE / "app.html").read_text(encoding="utf-8")
     csp = ('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; '
-           'connect-src \'self\' https://api.github.com https://graph.facebook.com https://graph.threads.net https://www.googleapis.com; '
+           'connect-src \'self\' https://api.github.com https://graph.facebook.com https://graph.threads.net https://www.googleapis.com https://api.zernio.com; '
            'img-src \'self\'; manifest-src \'self\'; base-uri \'none\'; form-action \'none\'"><meta name="robots" content="noindex,nofollow">'
            '<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png">')
     for n in (192, 512):

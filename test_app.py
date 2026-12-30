@@ -1,4 +1,4 @@
-import base64, json, os, tempfile, threading, unittest, urllib.error, urllib.request
+import base64, io, json, os, tempfile, threading, unittest, urllib.error, urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -128,6 +128,97 @@ class Collect(unittest.TestCase):
             self.assertEqual(sosmed.sentiment(t), s)
 
 
+def zfake(limit_once=[], **change):
+    """Tiruan API Zernio menurut dokumentasi v2. change: jawaban pengganti atau galat per alamat."""
+    acc = lambda i, p, u, **k: dict(dict(id=i, platform=p, username=u, displayName=u.title(), status="connected", needsReconnection=False), **k)
+    done = dict(nextCursor=None, hasMore=False)
+    com = lambda i, text, who="ani", at=T1, **k: dict(dict(id="z:" + i, platformCommentId=i, message=text, createdTime=at, likeCount=3, url=None, replies=[],
+                                                      **{"from": dict(username=who, name=who, isOwner=who == "kopi")}), **k)
+
+    def answer(endpoint, headers, **p):
+        assert headers == {"Authorization": "Bearer sk_uji"} and "sk_uji" not in endpoint + json.dumps(p)
+        path = endpoint.split("/v2/")[1]
+        if limit_once:
+            raise limit_once.pop()
+        if path in change:
+            if isinstance(change[path], Exception):
+                raise change[path]
+            return change[path]
+        if path == "accounts":
+            return dict(data=[acc("z1", "instagram", "kopi"), acc("z2", "facebook", "kopikita"), acc("z3", "tiktok", "kopi", needsReconnection=True), acc("z4", "linkedin", "kopi")], pagination=done)
+        if path == "comments/posts":
+            assert p["since"] == "2026-09-02T00:00:00Z"
+            post = dict(id="p-" + p["accountId"], content="Menu baru", permalink="https://ig/p", createdTime=T1, commentCount=4)
+            return dict(data=[post, dict(post, id="kosong", commentCount=0), dict(post, id="iklan", isAd=True)], pagination=done, meta=dict(failedAccounts=[]))
+        if path == "comments":
+            if p.get("parentCommentId"):
+                return dict(data=[com(p["accountId"] + "r1", "balasan satu"), com(p["accountId"] + "r2", "balasan dua")], pagination=done)
+            if not p.get("cursor"):
+                return dict(data=[com(p["accountId"] + "c1", "Kopikita enak", repliesHasMore=True), com(p["accountId"] + "c2", "terima kasih", "kopi")], pagination=dict(nextCursor="2", hasMore=True))
+            return dict(data=[com(p["accountId"] + "c3", "lama", at="2026-10-01T00:00:00Z"), com(p["accountId"] + "c4", None), com(p["accountId"] + "c5", "dua kali"), com(p["accountId"] + "c5", "dua kali")], pagination=done)
+        if path == "accounts/z1/mentions":
+            return dict(data=[dict(id="t1", caption="bareng kopi", username="budi", permalink="https://ig/t1", timestamp=T1, likeCount=5, commentsCount=1), dict(id="t0", caption="lama", timestamp="2026-01-01T00:00:00Z")], pagination=done)
+        if path == "accounts/z2/mentions":
+            return dict(data=[dict(id=p["type"], message="Halo Kopikita", createdTime=T1, permalinkUrl="https://fb/1", **{"from": {"name": "Cici"}})], pagination=done)
+        if path.startswith("accounts/z1/hashtags/"):
+            m = dict(id="h1", caption="#kopikita ramai", permalink="https://ig/h1", timestamp=T1, likeCount=9, commentsCount=2)
+            return dict(topMedia=[m], recentMedia=[m, dict(m, id="h2")])
+        if path == "metrics/insights":
+            return dict(data=[dict(breakdown=b, dimension=v, metrics=dict(follower_demographics=n)) for b, v, n in (("age", "25-34", .456), ("age", "18-24", .3), ("city", "Solo", None))], meta=dict(units=dict(follower_demographics="share")))
+        raise AssertionError(path)
+    return answer
+
+
+class Zernio(unittest.TestCase):
+    def pull(self, fn, **project):
+        run = sosmed.Run()
+        with mock.patch("sosmed.call", fn), mock.patch("sosmed.sleep") as self.sleep:
+            sosmed.meta(run, dict(dict(keywords=["Kopikita"], pages=["z1", "z2", "z3"], hashtags=[]), **project), A, B, signed(zernio=dict(key="sk_uji", accounts=[])))
+        self.status = {s[0]: s[2] for s in run.status}
+        return run, {(r["platform"], r["kind"], r["ext_id"]) for r in run.rows}
+
+    def test_everything_is_read(self):
+        run, got = self.pull(zfake())
+        want = {(p, k, z + c) for p, z in (("instagram", "z1"), ("facebook", "z2")) for k, c in (("komentar", "c1"), ("komentar", "c5"), ("balasan", "r1"), ("balasan", "r2"))}
+        want |= {("instagram", "tag", "t1"), ("facebook", "tag", "tagged"), ("facebook", "posting", "visitor"), ("instagram", "hashtag", "h1"), ("instagram", "hashtag", "h2")}
+        self.assertEqual(got, want)
+        self.assertEqual(len(run.rows), len(want))
+        r = [x for x in run.rows if x["ext_id"] == "z1c1"][0]
+        self.assertEqual((r["source"], r["author"], r["likes"], r["parent"], r["url"], r["matched"]), ("@kopi", "ani", 3, "Menu baru", "https://ig/p", 1))
+        self.assertIn(dict(platform="instagram", account="@kopi", metric="follower_demographics", by="age", data=[["25-34", 45.6], ["18-24", 30.0]]), run.audience)
+        self.assertIn("Hubungkan ulang", self.status["TikTok: @kopi"])
+        self.assertNotIn("LinkedIn", json.dumps(run.status))
+
+    def test_only_chosen_accounts(self):
+        run, got = self.pull(zfake(), pages=["z2"])
+        self.assertEqual({p for p, _, _ in got}, {"facebook"})
+        run, got = self.pull(zfake(), pages=[])
+        self.assertFalse(got)
+        self.assertIn("Tersedia: Instagram @kopi, Facebook Kopikita", self.status["Akun terhubung"])
+
+    def test_limits_and_refusals(self):
+        E = sosmed.ApiError
+        self.pull(zfake(limit_once=[E("pelan", "rate_limited", 429, 7)]))
+        self.sleep.assert_called_once_with(7)
+        self.pull(zfake(accounts=E("Invalid API key", "invalid_credentials", 401)))
+        self.assertIn("kunci Zernio ditolak", self.status["Akun lewat Zernio"])
+        run, got = self.pull(zfake(**{"accounts/z1/hashtags/kopikita": E("Connect this account with Facebook Login", "x", 400), "accounts/z1/mentions": E("Budget used", "rate_limited", 429, 400000),
+                                      "metrics/insights": E("Too few", "tiktok_insufficient_followers", 400), "comments": E("Not found", "post_not_found", 404)}))
+        self.assertEqual(self.status["Instagram: #kopikita"], "Belum tersedia: hubungkan Instagram lewat login Facebook")
+        self.assertEqual(self.status["Instagram: tag @kopi"], "Gagal: Budget used")
+        self.assertEqual(self.status["Instagram: demografi @kopi"], "Belum tersedia; minimal 100 pengikut")
+        self.assertEqual(self.status["Instagram: komentar @kopi"], "Gagal: Not found")
+        self.sleep.assert_not_called()
+        self.pull(zfake(**{"comments/posts": dict(data=[], pagination=dict(nextCursor=None), meta=dict(failedAccounts=[dict(accountId="z1", error="Token expired")]))}))
+        self.assertEqual(self.status["Facebook: komentar Kopikita"], "Gagal: Token expired")
+
+    def test_error_details(self):
+        err = urllib.error.HTTPError("https://x", 429, "", {"Retry-After": "12"}, io.BytesIO(b'{"error":{"code":"rate_limited","message":"Slow down"}}'))
+        with mock.patch.object(sosmed.OPENER, "open", side_effect=err), self.assertRaises(sosmed.ApiError) as e:
+            sosmed.call("https://x", {})
+        self.assertEqual((str(e.exception), e.exception.reason, e.exception.status, e.exception.wait), ("Slow down", "rate_limited", 429, 12))
+
+
 class Site(unittest.TestCase):
     def setUp(self):  # putaran asli hanya memperlambat tes
         p = mock.patch.object(build_site, "ROUNDS", 1000); p.start(); self.addCleanup(p.stop)
@@ -247,6 +338,10 @@ class App(unittest.TestCase):
         got = self.req("api/state")
         self.assertEqual(json.loads(got)["links"], {"meta": [{"id": "10", "name": "Pura Contoh", "ig": "pura"}], "threads": {"user": "pura", "until": "2027-02-28"}})
         self.assertNotIn(b"THrahasia", got)
+        self.req("api/keys", dict(name="meta", value=signed(zernio=dict(key="sk_rahasia", accounts=[dict(id="z1", platform="instagram", name="@kopi", extra=1)]))))
+        got = self.req("api/state")
+        self.assertEqual(json.loads(got)["links"]["meta"], [{"id": "z1", "name": "@kopi", "platform": "instagram"}])
+        self.assertNotIn(b"sk_rahasia", got)
         ids = [json.loads(self.req("api/project", dict(name=n, keywords=["bagus"])))["id"] for n in ("Satu", "Dua")]
         c = app.db(); [app.save(c, i, self.rows(), datetime.now(timezone.utc)) for i in ids]
         self.req("api/delete", dict(project=ids[0]))

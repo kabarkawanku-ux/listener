@@ -137,7 +137,7 @@ def collect(c, pid, cfg, d0, d1, sources, note=lambda s: None):
         c.execute("REPLACE INTO audience VALUES(?,?,?,?,?,?,?)", (pid, x["platform"], x["account"], x["metric"], x["by"], json.dumps(x["data"]), now.isoformat()))
     for x in run.status:  # jangan pernah menampilkan kunci dalam pesan galat
         for v in filter(None, key.values()):
-            x[2] = re.sub(r"\b(EAA|TH[A-Z])\w{20,}", "***", x[2].replace(v, "***"))
+            x[2] = re.sub(r"\b(EAA|TH[A-Z]|sk_|zrk_)\w{16,}", "***", x[2].replace(v, "***"))
     c.execute("REPLACE INTO runs VALUES(?,?,?,?)", (pid, now.isoformat(), rentang(d0, d1), json.dumps(run.status)))
     c.commit()
     return new
@@ -186,7 +186,9 @@ def links():
             d = sosmed.unpack(os.environ.get(v))
         except ValueError:
             d = None
-        if d and k == "meta":
+        if d and d.get("zernio"):
+            out[k] = [{x: u.get(x, "") for x in ("id", "name", "platform")} for u in d["zernio"]["accounts"]]
+        elif d and k == "meta":
             out[k] = [dict(id=p["id"], name=p["name"], ig=(p.get("instagram_business_account") or {}).get("username", "")) for p in d["pages"]]
         elif d:
             out[k] = {x: d.get(x, "") for x in ("user", "until")}
@@ -222,7 +224,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' https://graph.facebook.com https://www.googleapis.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' https://graph.facebook.com https://www.googleapis.com https://api.zernio.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         if name:
             self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
         self.end_headers()

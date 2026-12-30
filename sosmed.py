@@ -1,18 +1,20 @@
 """Pengumpul YouTube, Instagram, Facebook, Threads, X, dan TikTok lewat API resmi. Kunci dikirim di header, bukan di URL."""
 import base64, json, os, re, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from time import sleep
 from listener import MAX_BYTES, WIB, clean, has, parse_date
 
 YT = "https://www.googleapis.com/youtube/v3/"
 THREADS = "https://graph.threads.net/v1.0/"
+ZERNIO = "https://api.zernio.com/v2/"
 GRAPH = "https://graph.facebook.com/%s/" % os.environ.get("META_API_VERSION", "v24.0")
 
 
 class ApiError(Exception):
-    def __init__(self, msg, reason=""):
+    def __init__(self, msg, reason="", status=0, wait=None):
         super().__init__(msg)
-        self.reason = reason
+        self.reason, self.status, self.wait = reason, status, wait
 
 
 def unpack(value):
@@ -46,7 +48,8 @@ def call(endpoint, headers, **params):
         if not err.get("message"):
             err = dict(message=body.get("detail") or body.get("title") or "")
         reason = ((err.get("errors") or [{}])[0].get("reason") or str(err.get("code", "")))
-        raise ApiError(clean(err.get("message") or "HTTP %d" % e.code)[:300], reason)
+        wait = e.headers.get("Retry-After") or ""
+        raise ApiError(clean(err.get("message") or "HTTP %d" % e.code)[:300], reason, e.code, int(wait) if wait.isdigit() else None)
 
 
 def matched(keywords, text):
@@ -332,6 +335,8 @@ def tiktok(run, keywords, links, a, b):
 
 # ---------- Instagram dan Facebook ----------
 def meta(run, project, a, b, token):
+    if (unpack(token) or {}).get("zernio"):
+        return zernio(run, project, a, b, unpack(token)["zernio"]["key"])
     keywords = project["keywords"]
     inside = lambda d: d and a <= d < b
     unix = lambda d: int(d.timestamp())
@@ -500,3 +505,152 @@ def language(text):
     n = {k: sum(x in v for x in w) for k, v in LANG.items()}
     best = max(n, key=n.get)
     return best if n[best] >= 1 and len(w) >= 3 else ""
+
+
+# ---------- Akun yang dihubungkan lewat Zernio ----------
+def zernio(run, project, a, b, key, most_posts=120):
+    """Instagram, Facebook, Threads, dan TikTok milik sendiri atau klien. Zernio memegang izin platformnya, jadi tidak perlu aplikasi Meta sendiri."""
+    label = dict(instagram="Instagram", facebook="Facebook", threads="Threads", tiktok="TikTok")
+    inside = lambda d: d and a <= d < b
+    hit = lambda text: int(matched(project["keywords"], text or ""))
+
+    def get(path, **p):
+        for left in range(6, -1, -1):  # paket gratis dibatasi 60 permintaan per menit
+            try:
+                return call(ZERNIO + path, {"Authorization": "Bearer " + key}, **p)
+            except ApiError as ex:
+                wait = 15 if ex.wait is None else max(1, ex.wait)
+                if ex.status != 429 or not left or wait > 90:
+                    raise
+                sleep(wait)
+
+    def pages(path, most=10, stop=None, **p):
+        """Kembalikan semua baris dan tanda bila masih ada yang belum terbaca."""
+        out, cursor, p = [], None, dict(dict(limit=100), **p)
+        for _ in range(most):
+            d = get(path, cursor=cursor, **p)
+            bad = (d.get("meta") or {}).get("failedAccounts")
+            if bad:
+                x = bad[0] if isinstance(bad[0], dict) else {}
+                raise ApiError(clean(str(x.get("error") or x.get("message") or x.get("code") or "akun ini tidak bisa dibaca"))[:300])
+            out += d.get("data") or []
+            cursor = d["pagination"].get("nextCursor")
+            if not cursor or (stop and out and stop(out[-1])):
+                return out, False
+        return out, True
+
+    def comments(u, name):
+        out, seen, failed = [], set(), 0
+        # Komentar baru bisa muncul di posting lama, jadi posting 90 hari sebelum periode ikut dibaca.
+        posts, cut = pages("comments/posts", 5, accountId=u["id"], since=(a - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ"), sort="created-desc")
+        posts = [p for p in {p["id"]: p for p in posts}.values() if p.get("commentCount") and not p.get("isAd")]
+
+        def add(c, post, kind):
+            d, who, cid = parse_date(c.get("createdTime")), c.get("from") or {}, c.get("platformCommentId") or c["id"]
+            if inside(d) and clean(c.get("message")) and not who.get("isOwner") and cid not in seen:
+                seen.add(cid)
+                out.append(row(u["platform"], kind, cid, c["message"], c.get("url") or post.get("permalink"), d, source=name,
+                               author=who.get("username") or who.get("name") or "", likes=c.get("likeCount"),
+                               parent=clean(post.get("content"))[:140] or "Posting tanpa teks", parent_url=post.get("permalink") or "", matched=hit(c["message"])))
+            kids = c.get("replies") or []
+            if c.get("repliesHasMore") and u["platform"] != "threads":
+                kids = pages("comments", 5, accountId=u["id"], postId=post["id"], parentCommentId=c["id"])[0]
+            for r in kids:
+                add(r, post, "balasan")
+        last = None
+        for post in posts[:most_posts]:
+            try:
+                got, more = pages("comments", accountId=u["id"], postId=post["id"])
+                cut = cut or more
+                for c in got:
+                    add(c, post, "komentar")
+            except ApiError as ex:
+                if ex.status in (401, 402, 429):
+                    raise
+                failed, last = failed + 1, ex
+        if last and failed == len(posts):
+            raise last
+        note = ["%d posting tidak bisa dibaca" % failed] if failed else []
+        note += ["hanya %d posting terbaru yang dibaca" % most_posts] if len(posts) > most_posts or cut else []
+        return out, "Belum lengkap: " + ", ".join(note) if note else ""
+
+    def tagged(u, name, kind):
+        when = lambda x: parse_date(x.get("timestamp") or x.get("taggedTime") or x.get("createdTime"))
+        got, _ = pages("accounts/%s/mentions" % u["id"], type=kind, limit=50, stop=lambda x: when(x) and when(x) < a)
+        return [row(u["platform"], "tag" if kind == "tagged" else "posting", x["id"], x.get("caption") or x.get("message"), x.get("permalink") or x.get("permalinkUrl"),
+                    when(x), source=name, author=x.get("username") or (x.get("from") or {}).get("name") or "", likes=x.get("likeCount"), comments=x.get("commentsCount"),
+                    matched=1 if kind == "tagged" else hit(x.get("message")))
+                for x in got if inside(when(x))], ""
+
+    def hashtag(tag):
+        for i, u in enumerate(ig):
+            try:
+                d = get("accounts/%s/hashtags/%s" % (u["id"], urllib.parse.quote(tag, safe="")), limit=50)
+                break
+            except ApiError as ex:
+                if i == len(ig) - 1:
+                    raise ex
+        got = {m["id"]: m for m in (d.get("topMedia") or []) + (d.get("recentMedia") or [])}
+        return [row("instagram", "hashtag", m["id"], m.get("caption"), m.get("permalink"), parse_date(m["timestamp"]), source="#" + tag,
+                    likes=m.get("likeCount"), comments=m.get("commentsCount"))
+                for m in got.values() if inside(parse_date(m.get("timestamp")))], ""
+
+    def people(u, name):
+        d = get("metrics/insights", accountId=u["id"], groupBy="demographic", breakdown="city,country" if u["platform"] == "facebook" else "age,gender,city,country",
+                timeframe="this_month" if u["platform"] == "instagram" else None)
+        units, found = (d.get("meta") or {}).get("units") or {}, {}
+        for x in d.get("data") or []:
+            for m, v in (x.get("metrics") or {}).items():
+                if v is not None and x.get("dimension"):
+                    unit = units.get(m)
+                    share = (unit.get("unit") if isinstance(unit, dict) else unit) == "share"
+                    kind = "engaged_audience_demographics" if "engaged" in m else "follower_demographics"
+                    found.setdefault((kind, x["breakdown"]), []).append([x["dimension"], round(v * 100, 1) if share else v])
+        run.audience.extend(dict(platform=u["platform"], account=name, metric=m, by=by, data=rows) for (m, by), rows in found.items())
+        return [], "OK, %d rincian" % len(found) if found else "Belum tersedia; minimal 100 pengikut"
+
+    def soft(fn):
+        """Batas dari platform bukan kerusakan, jadi tidak ditandai gagal."""
+        def go(*x):
+            try:
+                return fn(*x)
+            except ApiError as ex:
+                if "insufficient_followers" in ex.reason or re.search(r"\b100 followers", str(ex)):
+                    return [], "Belum tersedia; minimal 100 pengikut"
+                if re.search("facebook login", str(ex), re.I):
+                    return [], "Belum tersedia: hubungkan Instagram lewat login Facebook"
+                raise
+        return go
+    try:
+        run.note("Akun terhubung")
+        accounts = [u for u in pages("accounts", 5, excludeHidden="true")[0] if u["platform"] in label]
+    except Exception as ex:
+        bad = getattr(ex, "status", 0) == 401
+        run.status.append(["Akun lewat Zernio", 0, "Gagal: " + ("kunci Zernio ditolak. Masukkan kunci baru di Pengaturan." if bad else str(ex)[:300])])
+        return
+    title = lambda u: u.get("displayName") or u["username"] if u["platform"] == "facebook" else "@" + u["username"].lstrip("@")
+    chosen = [u for u in accounts if u["id"] in project.get("pages", [])]
+    if not chosen:
+        names = ", ".join("%s %s" % (label[u["platform"]], title(u)) for u in accounts)
+        run.status.append(["Akun terhubung", 0, "Pilih akun untuk proyek ini di menu Proyek. Tersedia: " + names if names else "Belum ada akun yang dihubungkan"])
+        return
+    ready = []
+    for u in chosen:
+        if u.get("status") == "disconnected" or u.get("needsReconnection"):
+            run.status.append(["%s: %s" % (label[u["platform"]], title(u)), 0, "Gagal: sambungan akun ini sudah berakhir. Hubungkan ulang di Pengaturan."])
+        else:
+            ready.append(u)
+    ig = [u for u in ready if u["platform"] == "instagram"]
+    for u in ready:
+        name, where = title(u), label[u["platform"]]
+        run.step("%s: komentar %s" % (where, name), comments, u, name)
+        if u["platform"] in ("instagram", "facebook"):
+            run.step("%s: tag %s" % (where, name), soft(tagged), u, name, "tagged")
+        if u["platform"] == "facebook":
+            run.step("Facebook: posting pengunjung %s" % name, tagged, u, name, "visitor")
+        if u["platform"] != "threads":
+            run.step("%s: demografi %s" % (where, name), soft(people), u, name)
+    # Tanpa pilihan hashtag, kata kunci dipakai sebagai hashtag.
+    tags = project.get("hashtags") or list(dict.fromkeys(filter(None, (re.sub(r"\W", "", k).lower() for k in project["keywords"]))))[:5]
+    for t in tags if ig else []:
+        run.step("Instagram: #" + t, soft(hashtag), t)
