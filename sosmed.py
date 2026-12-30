@@ -1,5 +1,5 @@
 """Pengumpul YouTube, Instagram, Facebook, Threads, X, dan TikTok lewat API resmi. Kunci dikirim di header, bukan di URL."""
-import json, os, re, urllib.error, urllib.parse, urllib.request
+import base64, json, os, re, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from listener import MAX_BYTES, WIB, clean, has, parse_date
@@ -13,6 +13,14 @@ class ApiError(Exception):
     def __init__(self, msg, reason=""):
         super().__init__(msg)
         self.reason = reason
+
+
+def unpack(value):
+    """Kunci yang disimpan tombol Hubungkan: "LS1." + base64url(JSON), berisi token dan nama akunnya. Token biasa menghasilkan None."""
+    if not (value or "").startswith("LS1."):
+        return None
+    raw = value[4:]
+    return json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -223,6 +231,7 @@ def audience(run, platform, account, get, metrics):
 
 # ---------- Threads ----------
 def threads_app(run, keywords, a, b, token):
+    token = (unpack(token) or {}).get("token") or token
     inside = lambda d: d and a <= d < b
     fields = "id,text,username,permalink,timestamp,is_reply"
     get = lambda path, **p: call(THREADS + path, {"Authorization": "Bearer " + token}, **p)
@@ -341,7 +350,8 @@ def meta(run, project, a, b, token):
                 return
     try:
         run.note("Meta: daftar halaman")
-        accounts = list(pages("me/accounts", token, fields="id,name,access_token,instagram_business_account{id,username}", limit=100))
+        saved = unpack(token)
+        accounts = saved["pages"] if saved else list(pages("me/accounts", token, fields="id,name,access_token,instagram_business_account{id,username}", limit=100))
     except Exception as ex:
         run.status.append(["Facebook dan Instagram", 0, "Gagal: %s" % ex])
         return

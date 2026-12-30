@@ -1,4 +1,4 @@
-import json, os, tempfile, threading, unittest, urllib.error, urllib.request
+import base64, json, os, tempfile, threading, unittest, urllib.error, urllib.request
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -8,6 +8,10 @@ A, B = datetime(2026, 12, 1, tzinfo=timezone.utc), datetime(2026, 12, 31, tzinfo
 ONLY_OWN, XQ = 0, []
 T1 = "2026-12-20T03:00:00Z"
 PAGE = {"id": "10", "name": "Pura Contoh", "access_token": "PT", "instagram_business_account": {"id": "20", "username": "pura"}}
+
+
+def signed(**d):
+    return "LS1." + base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip("=")
 
 
 def snip(id, text):
@@ -125,10 +129,14 @@ class Collect(unittest.TestCase):
 
 
 class Site(unittest.TestCase):
+    def setUp(self):  # putaran asli hanya memperlambat tes
+        p = mock.patch.object(build_site, "ROUNDS", 1000); p.start(); self.addCleanup(p.stop)
+
     def run_site(self, tmp, prev=None, **env):
         saved = {}
         base = dict(SITE_PASSWORD="sandi-yang-panjang-sekali", LISTENER_PROJECTS=json.dumps([dict(name="Uji", keywords=["kopikita"], dm=True)]),
-                    SITE_URL="https://x.test", DARI="2026-12-01", SAMPAI="2026-12-30", **env)
+                    SITE_URL="https://x.test", DARI="2026-12-01", SAMPAI="2026-12-30")
+        base.update(env)
         rows = [sosmed.row("youtube", "komentar", "a" if prev is None else "b", "bagus", "https://y/a", A + timedelta(days=5)),
                 sosmed.row("facebook", "DM", "d", "rahasia", "https://y/b", A + timedelta(days=5))]
 
@@ -152,6 +160,34 @@ class Site(unittest.TestCase):
                 build_site.unlock(first, "salah")
             with self.assertRaises(SystemExit):
                 build_site.unlock(first[:-40] + b"x" + first[-39:], "sandi-yang-panjang-sekali")
+
+    def test_settings_written_by_app(self):
+        """Ganti nama proyek, koreksi, dan akun terhubung dari aplikasi ikut ke penarikan berikutnya."""
+        token = signed(pages=[PAGE])
+        with tempfile.TemporaryDirectory() as t:
+            first = self.run_site(t)
+            new = dict(saved="2026-12-30T01:00:00Z", projects=[dict(name="Nama Baru", keywords=["kopikita"], was="Uji")],
+                       fixes={"youtube|a": dict(sentiment="negatif", hidden=True)})
+            data = build_site.unlock(self.run_site(t, first, LISTENER_PROJECTS=json.dumps(new), META_ACCESS_TOKEN=token), "sandi-yang-panjang-sekali")
+            page = (Path(t) / "_site/index.html").read_text()
+            self.assertEqual(json.loads((Path(t) / "_site/manifest.webmanifest").read_text())["display"], "standalone")
+            self.assertTrue((Path(t) / "_site/icon-192.png").read_bytes().startswith(b"\x89PNG"))
+        a = [r for r in data["rows"] if r["ext_id"] == "a"][0]
+        self.assertEqual((a["sentiment"], a["manual"], a["hidden"]), ("negatif", 1, 1))
+        self.assertEqual([p["name"] for p in data["projects"]], ["Nama Baru"])
+        self.assertEqual((data["saved"], data["links"]["meta"][0]["ig"]), (new["saved"], "pura"))
+        self.assertNotIn("PT", json.dumps(data["links"]))
+        self.assertIn("const ONLINE=true", page)
+
+    def test_deleted_project_leaves_no_data(self):
+        with tempfile.TemporaryDirectory() as t:
+            data = build_site.unlock(self.run_site(t, self.run_site(t), LISTENER_PROJECTS=""), "sandi-yang-panjang-sekali")
+        self.assertEqual((data["projects"], data["rows"]), ([], []))
+
+    def test_settings_formats(self):
+        self.assertEqual(build_site.settings('[{"name":"A","keywords":["x"]}]')[0][0][0], "A")
+        with self.assertRaises(ValueError):
+            build_site.settings('[{"name":"A","keywords":["x"]},{"name":"A","keywords":["y"]}]')
 
     def test_short_password_refused(self):
         with mock.patch.dict(os.environ, SITE_PASSWORD="pendek"), self.assertRaises(SystemExit):
@@ -204,6 +240,19 @@ class App(unittest.TestCase):
         self.assertEqual(app.ENV.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(urllib.error.HTTPError):
             self.req("api/keys", dict(name="youtube", value="a\nMETA=1"))
+
+    def test_connected_account_and_delete(self):
+        self.req("api/keys", dict(name="meta", value=signed(pages=[PAGE])))
+        self.req("api/keys", dict(name="threads", value=signed(token="THrahasia", user="pura", until="2027-02-28")))
+        got = self.req("api/state")
+        self.assertEqual(json.loads(got)["links"], {"meta": [{"id": "10", "name": "Pura Contoh", "ig": "pura"}], "threads": {"user": "pura", "until": "2027-02-28"}})
+        self.assertNotIn(b"THrahasia", got)
+        ids = [json.loads(self.req("api/project", dict(name=n, keywords=["bagus"])))["id"] for n in ("Satu", "Dua")]
+        c = app.db(); [app.save(c, i, self.rows(), datetime.now(timezone.utc)) for i in ids]
+        self.req("api/delete", dict(project=ids[0]))
+        self.assertEqual([p["name"] for p in json.loads(self.req("api/state"))["projects"]], ["Dua"])
+        self.assertEqual({r["project"] for r in c.execute("SELECT project FROM mentions")}, {ids[1]})
+        c.close()
 
     def test_foreign_site_blocked(self):
         for h in ({"X-Listener": "0"}, {"Host": "jahat.test"}):

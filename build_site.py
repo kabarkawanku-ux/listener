@@ -2,7 +2,8 @@
 
 Dijalankan GitHub Actions (.github/workflows/tarik.yml). Isi data hanya bisa dibuka dengan SITE_PASSWORD.
 """
-import gzip, hashlib, hmac, json, os, subprocess, tempfile, urllib.error, urllib.request
+import gzip, hashlib, hmac, json, os, struct, subprocess, tempfile, urllib.error, urllib.request, zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import app
@@ -47,7 +48,11 @@ def previous(url):
         raise  # gangguan sementara tidak boleh menghapus data yang sudah terkumpul
 
 
-def restore(c, old, wanted):
+def restore(c, old, was):
+    """was: nama baru -> nama lama, untuk proyek yang baru saja diganti namanya."""
+    wanted = {p["name"] for p in c.execute("SELECT name FROM projects")}
+    new_name = {b: a for a, b in was.items() if b not in wanted}
+    old["projects"] = [dict(p, name=new_name.get(p["name"], p["name"])) for p in old["projects"]]
     ids = {p["id"]: p["name"] for p in old["projects"]}
     now = {p["name"]: p["id"] for p in c.execute("SELECT * FROM projects")}
     cols = app.COLS + ["fetched", "sentiment", "manual", "hidden"]
@@ -61,17 +66,50 @@ def restore(c, old, wanted):
     c.commit()
 
 
+def settings(raw):
+    """Isi secret LISTENER_PROJECTS: daftar proyek, atau {saved, projects, fixes} yang ditulis aplikasi online."""
+    d = json.loads(raw or "[]")
+    d = d if isinstance(d, dict) else dict(projects=d)
+    projects = [app.clean_config(p) for p in d.get("projects", [])]
+    if len({n for n, _ in projects}) < len(projects):
+        raise ValueError("ada nama proyek yang sama")
+    was = {n: p["was"] for (n, _), p in zip(projects, d.get("projects", [])) if p.get("was")}
+    return projects, was, d.get("fixes") or {}, str(d.get("saved") or "")
+
+
+def apply_fixes(c, fixes):
+    for key, v in fixes.items():
+        where = key.split("|", 1)
+        if v.get("sentiment") in app.SENT:
+            c.execute("UPDATE mentions SET sentiment=?, manual=1 WHERE platform=? AND ext_id=?", [v["sentiment"]] + where)
+        if "hidden" in v:
+            c.execute("UPDATE mentions SET hidden=? WHERE platform=? AND ext_id=?", [int(bool(v["hidden"]))] + where)
+    c.commit()
+
+
+def icon(n):
+    """Ikon aplikasi: empat batang gelombang suara putih di atas biru tua. PNG ditulis langsung supaya tidak perlu pustaka gambar."""
+    bars, w = ((.26, .13), (.42, .27), (.58, .19), (.74, .08)), .05
+    out = bytearray()
+    for y in range(n):
+        out.append(0)
+        for x in range(n):
+            u, v = (x + .5) / n, (y + .5) / n
+            a = max(max(0, min(1, (w - ((u - cx) ** 2 + max(0, abs(v - .5) - half) ** 2) ** .5) * n + .5)) for cx, half in bars)
+            out += bytes(round(b + (f - b) * a) for b, f in zip((17, 28, 38), (255, 255, 255)))
+    chunk = lambda t, d: struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(out), 9)) + chunk(b"IEND", b"")
+
+
 def main():
     env = os.environ.get
     password = env("SITE_PASSWORD", "")
     if len(password) < 16:
         raise SystemExit("Secret SITE_PASSWORD wajib diisi, minimal 16 karakter. Datanya berada di alamat publik, jadi sandi inilah pelindungnya.")
     try:
-        projects = [app.clean_config(p) for p in json.loads(env("LISTENER_PROJECTS", "") or "[]")]
-    except ValueError as ex:
+        projects, was, fixes, saved = settings(env("LISTENER_PROJECTS", ""))
+    except (ValueError, KeyError, TypeError, AttributeError) as ex:
         raise SystemExit("Secret LISTENER_PROJECTS tidak terbaca: %s" % ex)
-    if not projects:
-        raise SystemExit("Secret LISTENER_PROJECTS belum diisi. Salin dari Pengaturan di aplikasi Listener.")
     d1 = date.fromisoformat(env("SAMPAI") or datetime.now(WIB).date().isoformat())
     d0 = date.fromisoformat(env("DARI") or (d1 - timedelta(days=29)).isoformat())
     if d0 > d1 or (d1 - d0).days > 366:
@@ -80,20 +118,28 @@ def main():
         app.DB = Path(tmp) / "data.db"
         c = app.db()
         for name, cfg in projects:
-            if env("SERTAKAN_DM") != "ya":
-                cfg["dm"] = False  # DM pelanggan tidak ikut versi online kecuali diminta
             c.execute("INSERT INTO projects(name,config) VALUES(?,?)", (name, json.dumps(cfg)))
         c.commit()
         blob = None if env("MULAI_DARI_NOL") == "ya" else previous(env("SITE_URL", ""))
         if blob:
-            restore(c, unlock(blob, password), {n for n, _ in projects})
-        for i, p in enumerate(app.dump(c), 1):
-            new = app.collect(c, p["id"], p, d0, d1, app.SOURCES)
-            bad = sum(s[2].startswith(("Gagal", "Belum lengkap")) for s in app.dump(c)[i - 1]["run"]["status"])
-            print("Proyek %d: %d mention baru, %d sumber bermasalah" % (i, new, bad))  # log Actions publik: tanpa nama atau isi
-        rows = [dict(r) for r in c.execute("SELECT * FROM mentions WHERE kind!='DM' OR ?", (env("SERTAKAN_DM") == "ya",))]
+            restore(c, unlock(blob, password), was)
+        dm = env("SERTAKAN_DM") == "ya"  # DM pelanggan tidak ikut versi online kecuali diminta
+
+        def one(p):
+            mine = app.db()
+            try:
+                return app.collect(mine, p["id"], dict(p, dm=p["dm"] and dm), d0, d1, app.SOURCES)
+            finally:
+                mine.close()
+        with ThreadPoolExecutor(3) as pool:
+            new = list(pool.map(one, app.dump(c)))
+        apply_fixes(c, fixes)
+        for i, p in enumerate(app.dump(c)):
+            bad = sum(s[2].startswith(("Gagal", "Belum lengkap")) for s in p["run"]["status"])
+            print("Proyek %d: %d mention baru, %d sumber bermasalah" % (i + 1, new[i], bad))  # log Actions publik: tanpa nama atau isi
+        rows = [dict(r) for r in c.execute("SELECT * FROM mentions WHERE kind!='DM' OR ?", (dm,))]
         data = dict(projects=app.dump(c), rows=rows, made=datetime.now(timezone.utc).isoformat(),
-                    keys={k: bool(env(v)) for k, v in app.KEYS.items()})
+                    keys={k: bool(env(v)) for k, v in app.KEYS.items()}, links=app.links(), saved=saved, dm=dm)
         c.close()
     write(data, password, HERE / "_site")
 
@@ -103,7 +149,14 @@ def write(data, password, out):
     (out / "data.enc").write_bytes(lock(data, password))
     page = (HERE / "app.html").read_text(encoding="utf-8")
     csp = ('<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; script-src \'unsafe-inline\'; '
-           'connect-src \'self\'; base-uri \'none\'; form-action \'none\'"><meta name="robots" content="noindex,nofollow">')
+           'connect-src \'self\' https://api.github.com https://graph.facebook.com https://graph.threads.net https://www.googleapis.com; '
+           'img-src \'self\'; manifest-src \'self\'; base-uri \'none\'; form-action \'none\'"><meta name="robots" content="noindex,nofollow">'
+           '<link rel="manifest" href="manifest.webmanifest"><link rel="icon" href="icon-192.png"><link rel="apple-touch-icon" href="icon-192.png">')
+    for n in (192, 512):
+        (out / ("icon-%d.png" % n)).write_bytes(icon(n))
+    (out / "manifest.webmanifest").write_text(json.dumps(dict(
+        name="Listener", short_name="Listener", lang="id", start_url="./", scope="./", display="standalone", background_color="#111c26", theme_color="#111c26",
+        icons=[dict(src="icon-%d.png" % n, sizes="%dx%d" % (n, n), type="image/png", purpose="any maskable") for n in (192, 512)])))
     page = page.replace('<meta charset="utf-8">', '<meta charset="utf-8">' + csp, 1).replace("const ONLINE=false", "const ONLINE=true", 1)
     assert "const ONLINE=true" in page
     (out / "index.html").write_text(page, encoding="utf-8")

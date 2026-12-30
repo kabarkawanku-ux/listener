@@ -137,7 +137,7 @@ def collect(c, pid, cfg, d0, d1, sources, note=lambda s: None):
         c.execute("REPLACE INTO audience VALUES(?,?,?,?,?,?,?)", (pid, x["platform"], x["account"], x["metric"], x["by"], json.dumps(x["data"]), now.isoformat()))
     for x in run.status:  # jangan pernah menampilkan kunci dalam pesan galat
         for v in filter(None, key.values()):
-            x[2] = x[2].replace(v, "***")
+            x[2] = re.sub(r"\b(EAA|TH[A-Z])\w{20,}", "***", x[2].replace(v, "***"))
     c.execute("REPLACE INTO runs VALUES(?,?,?,?)", (pid, now.isoformat(), rentang(d0, d1), json.dumps(run.status)))
     c.commit()
     return new
@@ -157,7 +157,7 @@ def pull(pid, cfg, d0, d1, sources):
 
 def set_key(name, value):
     value = value.strip()
-    if not re.fullmatch(r"[\w\-.|%]{0,1000}", value):
+    if not re.fullmatch(r"[\w\-.|%]{0,40000}", value):
         raise ValueError("Kunci memuat karakter yang tidak dikenal")
     var = KEYS[name]
     lines = [l for l in (ENV.read_text().splitlines() if ENV.exists() else []) if l.partition("=")[0].strip() != var]
@@ -178,6 +178,21 @@ def clean_config(p):
     return p["name"].strip()[:80], cfg
 
 
+def links():
+    """Nama akun yang terhubung, tanpa tokennya."""
+    out = {}
+    for k, v in KEYS.items():
+        try:
+            d = sosmed.unpack(os.environ.get(v))
+        except ValueError:
+            d = None
+        if d and k == "meta":
+            out[k] = [dict(id=p["id"], name=p["name"], ig=(p.get("instagram_business_account") or {}).get("username", "")) for p in d["pages"]]
+        elif d:
+            out[k] = {x: d.get(x, "") for x in ("user", "until")}
+    return out
+
+
 def dump(c):
     """Semua yang dibutuhkan halaman, tanpa kunci."""
     runs = {r["project"]: dict(time=r["time"], period=r["period"], status=json.loads(r["status"])) for r in c.execute("SELECT * FROM runs")}
@@ -185,7 +200,9 @@ def dump(c):
     for r in c.execute("SELECT * FROM audience"):
         aud.setdefault(r["project"], []).append(dict(r, data=json.loads(r["data"])))
     drop = ("search_feeds", "tag_pages")
-    return [dict({k: v for k, v in json.loads(p["config"]).items() if k not in drop}, id=p["id"], name=p["name"], run=runs.get(p["id"]), audience=aud.get(p["id"], []))
+    stats = {r["project"]: dict(r) for r in c.execute("SELECT project, count(*) n, sum(sentiment='positif') positif, sum(sentiment='negatif') negatif FROM mentions WHERE hidden=0 GROUP BY project")}
+    return [dict({k: v for k, v in json.loads(p["config"]).items() if k not in drop}, id=p["id"], name=p["name"], run=runs.get(p["id"]), audience=aud.get(p["id"], []),
+                 stats=stats.get(p["id"]) or dict(n=0, positif=0, negatif=0))
             for p in c.execute("SELECT * FROM projects ORDER BY id")]
 
 
@@ -205,7 +222,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' https://graph.facebook.com https://www.googleapis.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         if name:
             self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
         self.end_headers()
@@ -224,12 +241,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.guard():
             return
-        if self.path == "/":
+        if self.path.split("?")[0] == "/":
             return self.send((HERE / "app.html").read_bytes(), "text/html; charset=utf-8")
         if self.path != "/api/state":
             return self.send({"error": "tidak ditemukan"}, code=404)
         c = db()
-        self.send(dict(app="listener", projects=dump(c), keys={k: bool(os.environ.get(v)) for k, v in KEYS.items()}, job=JOB,
+        self.send(dict(app="listener", projects=dump(c), keys={k: bool(os.environ.get(v)) for k, v in KEYS.items()}, job=JOB, links=links(),
                        today=datetime.now(WIB).date().isoformat()))
         c.close()
 
@@ -243,7 +260,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("permintaan terlalu besar")
             p = json.loads(self.rfile.read(n) or b"{}")
             fn = {"/api/mentions": self.mentions, "/api/project": self.project, "/api/keys": self.keys, "/api/pull": self.pull,
-                  "/api/mention": self.mention}.get(self.path)
+                  "/api/mention": self.mention, "/api/delete": self.delete}.get(self.path)
             if not fn:
                 return self.send({"error": "tidak ditemukan"}, code=404)
             fn(c, p)
@@ -278,6 +295,16 @@ class Handler(BaseHTTPRequestHandler):
             pid = c.execute("INSERT INTO projects(name,config) VALUES(?,?)", (name, json.dumps(cfg))).lastrowid
         c.commit()
         self.send({"id": pid})
+
+    def delete(self, c, p):
+        with LOCK:
+            if JOB["running"] and JOB["project"] == p["project"]:
+                raise ValueError("Tunggu penarikan data proyek ini selesai dulu")
+            for t in ("mentions", "runs", "audience"):
+                c.execute("DELETE FROM %s WHERE project=?" % t, (p["project"],))
+            c.execute("DELETE FROM projects WHERE id=?", (p["project"],))
+            c.commit()
+        self.send({"ok": True})
 
     def keys(self, c, p):
         set_key(p["name"], p["value"])
@@ -320,7 +347,7 @@ def seed(c):
 
 
 def main():
-    url = "http://127.0.0.1:%d/" % PORT
+    url = "http://localhost:%d/" % PORT  # Facebook hanya menerima localhost, bukan 127.0.0.1
     load_env(ENV)
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
