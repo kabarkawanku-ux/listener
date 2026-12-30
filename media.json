@@ -1,0 +1,24 @@
+{
+  "search_feeds": [
+    ["Fokus Jateng", "https://www.fokusjateng.com/?s={q}&feed=rss2"],
+    ["Nusa Time", "https://nusatime.com/?s={q}&feed=rss2"],
+    ["JatengOnline", "https://jatengonline.com/?s={q}&feed=rss2"],
+    ["Solokini", "https://solokini.com/?s={q}&feed=rss2"],
+    ["Lingkar Solo", "https://lingkarsolo.com/?s={q}&feed=rss2"],
+    ["Solo Event", "https://soloevent.id/?s={q}&feed=rss2"],
+    ["MettaNEWS", "https://mettanews.id/?s={q}&feed=rss2"],
+    ["Jateng Pos", "https://jatengpos.co.id/?s={q}&feed=rss2"],
+    ["Kilas Jateng", "https://kilasjateng.id/?s={q}&feed=rss2"],
+    ["Joglosemar News", "https://joglosemarnews.com/?s={q}&feed=rss2"],
+    ["Joglosemar.co", "https://joglosemar.co/?s={q}&feed=rss2"],
+    ["RRI Surakarta", "https://rri.co.id/surakarta/rss"]
+  ],
+  "tag_pages": [
+    ["detikcom", "https://www.detik.com/tag/{q}", "/d-\\d+/"],
+    ["Kompas.com", "https://www.kompas.com/tag/{q}", "/read/\\d{4}/"],
+    ["ANTARA", "https://www.antaranews.com/tag/{q}", "/(berita|foto|video)/\\d+/"],
+    ["Radar Solo", "https://radarsolo.jawapos.com/tag/{q}", "/\\d{10}/"],
+    ["Catra Warta", "https://www.catrawarta.com/?s={q}", "KATA"],
+    ["Vivia Media", "https://viviamedia.com/?s={q}", "KATA"]
+  ]
+}

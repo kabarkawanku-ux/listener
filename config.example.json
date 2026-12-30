@@ -1,0 +1,21 @@
+{
+  "days": 30,
+  "youtube_max_searches": 6,
+  "brands": [
+    {"name": "Tokopedia", "role": "brand", "keywords": ["tokopedia"], "require_any": [], "exclude": []},
+    {"name": "Shopee", "role": "kompetitor", "keywords": ["shopee"], "require_any": [], "exclude": []}
+  ],
+  "feeds": [
+    {"name": "Antara", "url": "https://www.antaranews.com/rss/terkini.xml"},
+    {"name": "Antara Ekonomi", "url": "https://www.antaranews.com/rss/ekonomi.xml"},
+    {"name": "CNN Indonesia", "url": "https://www.cnnindonesia.com/rss"},
+    {"name": "CNBC Indonesia", "url": "https://www.cnbcindonesia.com/rss"},
+    {"name": "Detik News", "url": "https://news.detik.com/rss"},
+    {"name": "Detik Finance", "url": "https://finance.detik.com/rss"},
+    {"name": "Okezone", "url": "https://sindikasi.okezone.com/index.php/rss/0/RSS2.0"},
+    {"name": "Republika", "url": "https://www.republika.co.id/rss"},
+    {"name": "Tempo Nasional", "url": "https://rss.tempo.co/nasional"},
+    {"name": "Tempo Bisnis", "url": "https://rss.tempo.co/bisnis"},
+    {"name": "Viva", "url": "https://www.viva.co.id/get/all"}
+  ]
+}
